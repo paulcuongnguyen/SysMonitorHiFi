@@ -1,0 +1,105 @@
+# Builds the Linux and Windows executables on GitHub's own machines.
+#  - on every push to main: build + smoke test (results under "Actions")
+#  - on a version tag (v1.2.0, ...): also publish them as a GitHub Release
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04        # older glibc = runs on more distributions
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Qt runtime libraries and a virtual display
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libegl1 libgl1 libxkbcommon-x11-0 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 \
+            libxcb-xfixes0 libdbus-1-3 libfontconfig1
+      - name: Build
+        run: ./build.sh
+      - name: Smoke test (start it, render one frame)
+        run: |
+          xvfb-run -a -s "-screen 0 1280x1100x24" ./SysMonitorHiFi --screenshot "$PWD/linux.png"
+          test -s linux.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            SysMonitorHiFi
+            linux.png
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PYTHON: python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build
+        shell: cmd
+        run: build_windows.bat
+      - name: Report what the GPU probe sees on real Windows
+        shell: bash
+        run: |
+          python - <<'PY'
+          import sysmonitor_hifi as m
+          print("cpu:", m.cpu_name())
+          for a in m._dxgi_adapters():
+              print("adapter:", a.Description, hex(a.VendorId),
+                    a.DedicatedVideoMemory >> 20, "MB dedicated,",
+                    a.SharedSystemMemory >> 20, "MB shared")
+          for counter in ("Dedicated Usage", "Shared Usage"):
+              try:
+                  print(counter, "=", m._PdhGpuMemory(counter, "none").read())
+              except Exception as exc:
+                  print(counter, "unavailable:", exc)
+          gpu = m.GpuProbe()
+          print("probe:", gpu.available, gpu.name, gpu.total >> 20, "MB")
+          print("autostart on:", m.set_autostart(True), m.autostart_enabled())
+          print("autostart off:", m.set_autostart(False), m.autostart_enabled())
+          PY
+      - name: Smoke test (start it, render one frame)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath .\SysMonitorHiFi.exe -ArgumentList '--screenshot', "$PWD\windows.png" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "exit code $($p.ExitCode)" }
+          if (-not (Test-Path windows.png)) { throw "no screenshot written" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            SysMonitorHiFi.exe
+            windows.png
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" \
+            --title "SysMonitor HiFi ${TAG#v}" --generate-notes
+          gh release upload "$TAG" linux/SysMonitorHiFi windows/SysMonitorHiFi.exe --clobber

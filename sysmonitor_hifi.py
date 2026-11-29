@@ -5,8 +5,11 @@
   Unit 2: analog meter for RAM   (scale ends at installed RAM).
   Unit 3: analog meter for VRAM  (scale ends at total GPU memory).
 
-The window keeps its aspect ratio when resized and lives in the system tray
-instead of the taskbar (closing it hides it; quit from the tray menu).
+  Unit 4: rocker switches for "always on top" and "start at login".
+
+The window keeps its aspect ratio when resized, remembers its size and
+position, and lives in the system tray instead of the taskbar (closing it
+hides it; quit from the tray menu).
 
 Requires: python3, PyQt5, psutil.  VRAM via pynvml / nvidia-smi (NVIDIA)
 or sysfs (AMD).
@@ -21,7 +24,8 @@ import subprocess
 import sys
 
 import psutil
-from PyQt5.QtCore import QElapsedTimer, QPointF, QRectF, Qt, QTimer
+from PyQt5.QtCore import (QElapsedTimer, QPointF, QRectF, QSettings, QSize, Qt,
+                          QTimer)
 from PyQt5.QtGui import (QColor, QFont, QFontDatabase, QFontMetricsF, QIcon, QImage, QLinearGradient,
                          QPainter, QPainterPath, QPen, QPixmap,
                          QRadialGradient)
@@ -38,9 +42,10 @@ UNIT_X = RAIL + 2
 UNIT_W = W - 2 * UNIT_X
 CPU_H = 300
 METER_H = 262
+CTRL_H = 60          # thin control unit with the rocker switches
 GAP = 10
 TOP = 16
-H = TOP + CPU_H + GAP + METER_H + GAP + METER_H + TOP
+H = TOP + CPU_H + GAP + METER_H + GAP + METER_H + GAP + CTRL_H + TOP
 STRIP_TOP = 30       # faceplate strip above each display window
 STRIP_BOTTOM = 44    # faceplate strip below each display window
 WIN_MARGIN = 40      # faceplate left/right of each display window
@@ -281,6 +286,70 @@ def load_fonts():
         QFontDatabase.addApplicationFont(path)
 
 
+# ----------------------------------------------------------------- autostart --
+def launch_command():
+    """Command line that starts this app again (frozen executable or script)."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable]
+    return [sys.executable, os.path.abspath(__file__)]
+
+
+def _autostart_file():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "autostart", "sysmonitor-hifi.desktop")
+
+
+_WIN_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def autostart_enabled():
+    if sys.platform == "win32":
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _WIN_RUN_KEY) as key:
+                winreg.QueryValueEx(key, "SysMonitorHiFi")
+            return True
+        except OSError:
+            return False
+    return os.path.exists(_autostart_file())
+
+
+def set_autostart(on):
+    """Start at login: an XDG autostart entry on Linux, the per-user Run
+    registry key on Windows. Returns True on success."""
+    try:
+        if sys.platform == "win32":
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _WIN_RUN_KEY, 0,
+                                winreg.KEY_SET_VALUE) as key:
+                if on:
+                    winreg.SetValueEx(key, "SysMonitorHiFi", 0, winreg.REG_SZ,
+                                      subprocess.list2cmdline(launch_command()))
+                else:
+                    winreg.DeleteValue(key, "SysMonitorHiFi")
+            return True
+        path = _autostart_file()
+        if not on:
+            if os.path.exists(path):
+                os.remove(path)
+            return True
+
+        def quote(arg):                      # desktop-entry Exec quoting
+            for ch in '\\"`$':
+                arg = arg.replace(ch, "\\" + ch)
+            return '"%s"' % arg.replace("%", "%%")
+
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write("[Desktop Entry]\nType=Application\nName=SysMonitor HiFi\n"
+                    "Comment=Vintage HiFi style CPU / RAM / VRAM monitor\n"
+                    "Exec=%s\nIcon=utilities-system-monitor\nTerminal=false\n"
+                    % " ".join(quote(a) for a in launch_command()))
+        return True
+    except OSError:
+        return False
+
+
 # --------------------------------------------------------- X11 window hints --
 class _XSizeHints(ctypes.Structure):
     _fields_ = [("flags", ctypes.c_long)] + [(n, ctypes.c_int) for n in (
@@ -446,11 +515,20 @@ class HiFiRack(QWidget):
         self.u_ram = QRectF(UNIT_X, y, UNIT_W, METER_H)
         y += METER_H + GAP
         self.u_vram = QRectF(UNIT_X, y, UNIT_W, METER_H)
+        y += METER_H + GAP
+        self.u_ctrl = QRectF(UNIT_X, y, UNIT_W, CTRL_H)
 
+        self.settings = QSettings("SysMonitorHiFi", "SysMonitorHiFi")
+        self.persist = True              # main() turns this off for screenshots
         self.tray = None
         self._tray_tip = ""
         self._told_about_tray = False
-        self._on_top = False
+        self._on_top = self.settings.value("on_top", False, type=bool)
+        self._autostart = autostart_enabled()
+        self._save = QTimer(self)
+        self._save.setSingleShot(True)
+        self._save.timeout.connect(self.save_window)
+        self.setMouseTracking(True)
         self._snap_by_height = False
         self._snap = QTimer(self)
         self._snap.setSingleShot(True)
@@ -477,6 +555,20 @@ class HiFiRack(QWidget):
     def readout_rect(unit):
         return QRectF(unit.right() - WIN_MARGIN - 112,
                       unit.bottom() - STRIP_BOTTOM / 2 - 12, 112, 24)
+
+    def switch_rect(self, index):
+        """Bezel of rocker switch 0 (always on top) or 1 (autostart)."""
+        u = self.u_ctrl
+        right = u.right() - WIN_MARGIN - (1 - index) * 110
+        return QRectF(right - 32, u.center().y() - 22, 32, 44)
+
+    def switch_at(self, pos):
+        s, ox, oy = self.view()
+        pt = QPointF((pos.x() - ox) / s, (pos.y() - oy) / s)
+        for i in (0, 1):
+            if self.switch_rect(i).adjusted(-3, -3, 3, 3).contains(pt):
+                return i
+        return None
 
     def bars_geometry(self):
         g = self.window_rect(self.u_cpu)
@@ -576,6 +668,32 @@ class HiFiRack(QWidget):
             self._snap.start(180)
         # Qt rewrites the size hints (dropping the aspect) when it resizes
         QTimer.singleShot(300, self.apply_wm_hints)
+        self._save.start(800)
+
+    def moveEvent(self, _):
+        self._save.start(800)
+
+    def save_window(self):
+        if self.persist and not (self.isMaximized() or self.isFullScreen()):
+            self.settings.setValue("geometry", self.saveGeometry())
+
+    def restore_window(self, default_size):
+        """Size and position from the last run, else the given default."""
+        geometry = self.settings.value("geometry")
+        if not (geometry and self.restoreGeometry(geometry)):
+            self.resize(default_size)
+        self.resize(self.width(), round(self.width() * H / W))
+
+    def mousePressEvent(self, ev):
+        index = self.switch_at(ev.pos()) if ev.button() == Qt.LeftButton else None
+        if index == 0:
+            self.act_top.setChecked(not self._on_top)
+        elif index == 1:
+            self.act_auto.setChecked(not self._autostart)
+
+    def mouseMoveEvent(self, ev):
+        self.setCursor(Qt.PointingHandCursor if self.switch_at(ev.pos())
+                       is not None else Qt.ArrowCursor)
 
     def snap_ratio(self):
         if self.isMaximized() or self.isFullScreen():
@@ -648,6 +766,8 @@ class HiFiRack(QWidget):
         self.draw_led(p, self.u_cpu, self.cpu_avg / 100 >= OVERLOAD)
         self.draw_led(p, self.u_ram, self.needle["ram"][0] >= OVERLOAD)
         self.draw_led(p, self.u_vram, self.needle["vram"][0] >= OVERLOAD)
+        self.draw_switch(p, self.switch_rect(0), self._on_top)
+        self.draw_switch(p, self.switch_rect(1), self._autostart)
         p.end()
 
     # -- static layer: everything that never moves, cached in a pixmap --------
@@ -685,6 +805,7 @@ class HiFiRack(QWidget):
         self.draw_meter_face(p, self.u_vram,
                              self.gpu.total / GIB if self.gpu.available else 0,
                              "VRAM")
+        self.draw_control_strip(p)
         p.end()
         return pm
 
@@ -713,6 +834,49 @@ class HiFiRack(QWidget):
 
     def draw_faceplate(self, p, u, seed, title, note, readout_label):
         p.save()
+        self.draw_plate(p, u, seed)
+
+        g_win = self.window_rect(u)
+        ty = u.top() + STRIP_TOP / 2
+        title_font, note_font = font(11, True, 1.6), font(8, False, 0.8)
+        engraved(p, g_win.left(), ty, title, title_font)
+        room = g_win.width() - QFontMetricsF(title_font).horizontalAdvance(title) - 18
+        note = QFontMetricsF(note_font).elidedText(note, Qt.ElideRight, room)
+        engraved(p, g_win.right(), ty, note, note_font, Qt.AlignRight,
+                 QColor("#45423e"))
+
+        by = u.bottom() - STRIP_BOTTOM / 2
+        engraved(p, g_win.left() + 16, by, "OVERLOAD", font(8, False, 1.2),
+                 color=QColor("#45423e"))
+        ro = self.readout_rect(u)
+        engraved(p, ro.left() - 8, by, readout_label, font(8, False, 1.2),
+                 Qt.AlignRight, QColor("#45423e"))
+        self.draw_recess(p, ro, 2.0)
+        p.fillRect(ro, QColor("#140806"))
+        self.draw_recess(p, g_win, 3.0)
+        p.restore()
+
+    def draw_control_strip(self, p):
+        u = self.u_ctrl
+        p.save()
+        self.draw_plate(p, u, 4)
+        cy = u.center().y()
+        left = u.left() + WIN_MARGIN
+        engraved(p, left, cy - 7, "SYSMONITOR HiFi", font(13, True, 2.2))
+        engraved(p, left, cy + 9, "SYSTEM PERFORMANCE MONITOR",
+                 font(7, False, 1.5), color=QColor("#45423e"))
+        small = font(8, False, 1.2)
+        for index, (line1, line2) in enumerate((("ALWAYS", "ON TOP"),
+                                                ("AUTO", "START"))):
+            r = self.switch_rect(index)
+            engraved(p, r.left() - 9, cy - 6, line1, small, Qt.AlignRight,
+                     QColor("#45423e"))
+            engraved(p, r.left() - 9, cy + 6, line2, small, Qt.AlignRight,
+                     QColor("#45423e"))
+        p.restore()
+
+    def draw_plate(self, p, u, seed):
+        """Brushed-aluminium faceplate with bevel and four rack screws."""
         p.setPen(Qt.NoPen)
         for i, a in enumerate((70, 45, 22)):               # shadow on the shelf
             p.setBrush(QColor(0, 0, 0, a))
@@ -739,26 +903,6 @@ class HiFiRack(QWidget):
         for sx in (u.left() + 16, u.right() - 16):         # rack screws
             for sy in (u.top() + 16, u.bottom() - 16):
                 self.draw_screw(p, sx, sy, seed * 7 + sx + sy)
-
-        g_win = self.window_rect(u)
-        ty = u.top() + STRIP_TOP / 2
-        title_font, note_font = font(11, True, 1.6), font(8, False, 0.8)
-        engraved(p, g_win.left(), ty, title, title_font)
-        room = g_win.width() - QFontMetricsF(title_font).horizontalAdvance(title) - 18
-        note = QFontMetricsF(note_font).elidedText(note, Qt.ElideRight, room)
-        engraved(p, g_win.right(), ty, note, note_font, Qt.AlignRight,
-                 QColor("#45423e"))
-
-        by = u.bottom() - STRIP_BOTTOM / 2
-        engraved(p, g_win.left() + 16, by, "OVERLOAD", font(8, False, 1.2),
-                 color=QColor("#45423e"))
-        ro = self.readout_rect(u)
-        engraved(p, ro.left() - 8, by, readout_label, font(8, False, 1.2),
-                 Qt.AlignRight, QColor("#45423e"))
-        self.draw_recess(p, ro, 2.0)
-        p.fillRect(ro, QColor("#140806"))
-        self.draw_recess(p, g_win, 3.0)
-        p.restore()
 
     @staticmethod
     def draw_recess(p, r, depth):
@@ -977,6 +1121,66 @@ class HiFiRack(QWidget):
         p.restore()
 
     # -- small parts ------------------------------------------------------------
+    @staticmethod
+    def draw_switch(p, r, on):
+        """Illuminated rocker switch: O (off) on top, I (on) at the bottom."""
+        p.save()
+        p.setPen(Qt.NoPen)
+        c = r.center()
+        if on:                                   # light spilling on the plate
+            halo = QRadialGradient(c, 46)
+            halo.setColorAt(0, QColor(255, 110, 30, 130))
+            halo.setColorAt(0.5, QColor(255, 70, 20, 45))
+            halo.setColorAt(1, QColor(255, 60, 20, 0))
+            p.setBrush(halo)
+            p.drawEllipse(c, 46, 46)
+        p.setBrush(QColor(0, 0, 0, 90))
+        p.drawRoundedRect(r.adjusted(-1, 0, 1, 2.5), 4, 4)
+        bezel = QLinearGradient(r.topLeft(), r.bottomRight())
+        bezel.setColorAt(0, QColor("#4a4947"))
+        bezel.setColorAt(0.5, QColor("#1b1a19"))
+        bezel.setColorAt(1, QColor("#0b0a0a"))
+        p.setBrush(bezel)
+        p.drawRoundedRect(r, 3.5, 3.5)
+
+        k = r.adjusted(4, 4, -4, -4)             # the rocker itself
+        if on:
+            body = QRadialGradient(QPointF(c.x(), c.y() + 3), 24)
+            body.setColorAt(0, QColor("#ffc070"))
+            body.setColorAt(0.35, QColor("#ff7a2a"))
+            body.setColorAt(0.75, QColor("#f03a1a"))
+            body.setColorAt(1, QColor("#c81a10"))
+        else:
+            body = QLinearGradient(k.topLeft(), k.bottomLeft())
+            body.setColorAt(0, QColor("#4a100c"))
+            body.setColorAt(1, QColor("#75201a"))
+        p.setBrush(body)
+        p.drawRoundedRect(k, 2, 2)
+
+        top = QRectF(k.left(), k.top(), k.width(), k.height() / 2)
+        bottom = QRectF(k.left(), c.y(), k.width(), k.height() / 2)
+        pressed, raised = (bottom, top) if on else (top, bottom)
+        outer = pressed.top() if pressed is top else pressed.bottom()
+        shade = QLinearGradient(QPointF(0, c.y()), QPointF(0, outer))
+        shade.setColorAt(0, QColor(0, 0, 0, 0))  # pressed half tilts away
+        shade.setColorAt(1, QColor(0, 0, 0, 70 if on else 110))
+        p.fillRect(pressed, shade)
+        outer = raised.top() if raised is top else raised.bottom()
+        shine = QLinearGradient(QPointF(0, c.y()), QPointF(0, outer))
+        shine.setColorAt(0, QColor(255, 255, 255, 0))
+        shine.setColorAt(1, QColor(255, 255, 255, 70 if on else 45))
+        p.fillRect(raised, shine)
+        p.setPen(QPen(QColor(0, 0, 0, 70), 1))
+        p.drawLine(QPointF(k.left() + 1, c.y()), QPointF(k.right() - 1, c.y()))
+
+        mark = QColor(255, 255, 255, 240 if on else 150)
+        p.setPen(QPen(mark, 1.5, Qt.SolidLine, Qt.RoundCap))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(top.center(), 4.2, 4.2)                       # O
+        p.drawLine(QPointF(c.x(), bottom.center().y() - 4.5),
+                   QPointF(c.x(), bottom.center().y() + 4.5))       # I
+        p.restore()
+
     def draw_readout(self, p, u, s):
         r = self.readout_rect(u)
         f = font(15, True, 1.0, "DejaVu Sans Mono")
@@ -1013,8 +1217,13 @@ class HiFiRack(QWidget):
         self.menu = QMenu(self)
         self.act_toggle = self.menu.addAction("Hide window", self.toggle_window)
         self.act_top = QAction("Always on top", self.menu, checkable=True)
+        self.act_top.setChecked(self._on_top)
         self.act_top.toggled.connect(self.set_on_top)
         self.menu.addAction(self.act_top)
+        self.act_auto = QAction("Start at login", self.menu, checkable=True)
+        self.act_auto.setChecked(self._autostart)
+        self.act_auto.toggled.connect(self.set_autostart)
+        self.menu.addAction(self.act_auto)
         self.menu.addSeparator()
         self.menu.addAction("Quit", QApplication.quit)
         self.menu.aboutToShow.connect(lambda: self.act_toggle.setText(
@@ -1030,7 +1239,12 @@ class HiFiRack(QWidget):
         self.tray.setToolTip("SysMonitor HiFi")
         self.tray.show()
         if QApplication.platformName() != "xcb":
+            visible = self.isVisible()
             self.setWindowFlag(Qt.Tool, True)   # generic way off the taskbar
+            if visible:
+                self.show()
+        else:
+            self.apply_wm_hints()
         return True
 
     def tray_clicked(self, reason):
@@ -1063,8 +1277,19 @@ class HiFiRack(QWidget):
     def contextMenuEvent(self, ev):
         self.menu.exec_(ev.globalPos())
 
+    def set_autostart(self, on):
+        set_autostart(on)
+        self._autostart = autostart_enabled()        # show what really happened
+        if self.act_auto.isChecked() != self._autostart:
+            self.act_auto.blockSignals(True)
+            self.act_auto.setChecked(self._autostart)
+            self.act_auto.blockSignals(False)
+        self.update()
+
     def set_on_top(self, on):
         self._on_top = on
+        self.settings.setValue("on_top", on)
+        self.update()
         if QApplication.platformName() == "xcb":
             self.apply_wm_hints()        # just a window-manager state flag
         else:
@@ -1138,20 +1363,29 @@ def main():
         server.listen(key)
 
     rack = HiFiRack()
-    avail = app.primaryScreen().availableGeometry()
-    scale = min(1.0, (avail.height() - 60) / H)
-    rack.resize(int(W * scale), int(H * scale))
-
     if screenshot:                           # render a frame to PNG and exit
         path = sys.argv[sys.argv.index("--screenshot") + 1]
+        rack.persist = False
         rack.resize(W, H)
         rack.show()
         QTimer.singleShot(3000, lambda: (rack.grab().save(path), app.quit()))
-    else:
+        return app.exec_()
+
+    avail = app.primaryScreen().availableGeometry()
+    scale = min(1.0, (avail.height() - 60) / H)
+    rack.restore_window(QSize(int(W * scale), int(H * scale)))
+
+    def try_tray(attempts_left=15):
+        # right after login the desktop's tray may not be up yet: keep trying
         if rack.setup_tray():
             app.setQuitOnLastWindowClosed(False)
-        server.newConnection.connect(rack.reveal)
-        rack.show()
+        elif attempts_left:
+            QTimer.singleShot(2000, lambda: try_tray(attempts_left - 1))
+
+    try_tray()
+    app.aboutToQuit.connect(rack.save_window)
+    server.newConnection.connect(rack.reveal)
+    rack.show()
     return app.exec_()
 
 
