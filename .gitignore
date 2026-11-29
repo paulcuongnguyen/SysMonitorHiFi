@@ -1,0 +1,7 @@
+# built executables - publish these as GitHub Release assets instead
+/SysMonitorHiFi
+/SysMonitorHiFi.exe
+__pycache__/
+*.spec
+build/
+dist/
