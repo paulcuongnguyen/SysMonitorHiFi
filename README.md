@@ -24,6 +24,11 @@ It lives in the **system tray** rather than the taskbar, the window is
 
 ## Installation
 
+Ready-made executables for Linux and Windows are on the
+[Releases page](https://github.com/paulcuongnguyen/SysMonitorHiFi/releases/latest).
+The Linux one was built on Kubuntu 24.04; on Linux, download `SysMonitorHiFi`,
+then `chmod +x SysMonitorHiFi` and run it.
+
 ### Linux – build the executable
 
 You need `python3` with the `venv` module. On Debian / Ubuntu / Kubuntu:
@@ -32,9 +37,11 @@ You need `python3` with the `venv` module. On Debian / Ubuntu / Kubuntu:
 sudo apt install python3 python3-venv python3-pyqt5 python3-psutil
 ```
 
-Then download or clone this repository and, inside its folder, run:
+Then:
 
 ```bash
+git clone https://github.com/paulcuongnguyen/SysMonitorHiFi.git
+cd SysMonitorHiFi
 ./build.sh
 ./SysMonitorHiFi
 ```
@@ -62,7 +69,9 @@ if you move the folder.
 
 ### Windows 10 / 11
 
-**From a release:** download `SysMonitorHiFi.exe` and double-click it. The
+**From a release:** download `SysMonitorHiFi.exe` from the
+[Releases page](https://github.com/paulcuongnguyen/SysMonitorHiFi/releases/latest)
+and double-click it. The
 file is unsigned, so SmartScreen may show "Windows protected your PC" –
 choose *More info* → *Run anyway*.
 
